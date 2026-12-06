@@ -1,0 +1,11 @@
+{
+  "dependencies": {
+    "wrangler": "^4.171.0",
+    "web-push": "^4.0.0"
+  },
+  "private": true,
+  "scripts": {
+    "test": "node test.mjs",
+    "deploy": "wrangler deploy"
+  }
+}
