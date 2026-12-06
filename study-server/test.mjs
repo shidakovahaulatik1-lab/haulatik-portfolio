@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import { createECDH, randomBytes } from 'node:crypto';
 import { generateVAPIDKeys } from 'web-push';
-import worker,{dispatchDue,validSubscription} from './worker.mjs';
+import worker,{dispatchDue,validSubscription,unpackEvents} from './worker.mjs';
 const db=new DatabaseSync(':memory:');db.exec(readFileSync('schema.sql','utf8'));
 const DB={prepare(sql){let params=[];return {bind(...p){params=p;return this;},async first(){return db.prepare(sql).get(...params)||null;},async all(){return {results:db.prepare(sql).all(...params)};},async run(){return {meta:db.prepare(sql).run(...params)};}}},async batch(statements){db.exec('BEGIN');try{const results=[];for(const s of statements)results.push(await s.run());db.exec('COMMIT');return results;}catch(e){db.exec('ROLLBACK');throw e;}}};
 const keys=generateVAPIDKeys(),env={DB,PAIRING_CODE:'test-code-only',VAPID_PUBLIC_KEY:keys.publicKey,VAPID_PRIVATE_KEY:keys.privateKey,APP_URL:'https://shidakovahaulatik1-lab.github.io/haulatik-portfolio/study/'};
@@ -15,9 +15,14 @@ const ec=createECDH('prime256v1');ec.generateKeys();const sub={endpoint:'https:/
 assert(validSubscription(sub));assert(!validSubscription({...sub,endpoint:'https://push.apple.com.evil.example/a'}));assert(!validSubscription({...sub,endpoint:'https://localhost/a'}));
 const id='11111111-1111-4111-8111-111111111111';assert.equal((await worker.fetch(req('/api/subscribe','POST',{id,label:'Test iPhone',subscription:sub}),env)).status,200);
 const now=Date.now();const event={id:'one-task',due:now-60000,title:'Подготовка',body:'11:00 МЧП',day:'2026-12-06'};const update=(revision,events=[event])=>worker.fetch(req('/api/plan','PUT',{revision,events,offset:10,summary:false}),env);
-assert.equal((await update(0)).status,200);assert.equal((await update(0)).status,409);assert.equal((await update(1)).status,200);assert.equal((await update(2,[event,event])).status,400);
+assert.equal((await update(0)).status,200);assert.equal((await update(0)).status,200);assert.equal((await update(0,[{...event,title:'Stale edit'}])).status,409);assert.equal((await update(1,[{...event,body:'Changed'}])).status,200);assert.equal((await update(2,[event,event])).status,400);
 let requests=0;const network=async(url,options)=>{requests++;assert.equal(new URL(url).hostname,'web.push.apple.com');assert(options.headers.Authorization?.startsWith('vapid ')||options.headers.authorization?.startsWith('vapid '));assert(options.body.byteLength>100);return new Response(null,{status:201});};
 assert.equal((await dispatchDue(env,now,network)).accepted,1);assert.equal((await dispatchDue(env,now+60000,network)).accepted,0);assert.equal(requests,1);
 const another={...event,id:'retry-test',due:now};assert.equal((await update(2,[another])).status,200);let failed=0;const flaky=async()=>{failed++;return new Response(null,{status:failed===1?503:201});};assert.equal((await dispatchDue(env,now,flaky)).accepted,0);assert.equal((await dispatchDue(env,now+60000,flaky)).accepted,0);assert.equal((await dispatchDue(env,now+120000,flaky)).accepted,1);assert.equal(failed,2);
 const expired={...event,id:'expired-subscription',due:now};assert.equal((await update(3,[expired])).status,200);await dispatchDue(env,now,async()=>new Response(null,{status:410}));assert.equal(db.prepare('SELECT count(*) AS n FROM devices').get().n,0);
 console.log('PASS: authorization, CORS, Apple-only endpoints, encrypted VAPID push, plan revision conflicts, duplicate suppression, delayed retry, expired subscriptions.');
+
+const {gzipSync}=await import('node:zlib');assert.deepEqual(await unpackEvents({eventsGzip:gzipSync(JSON.stringify([event])).toString('base64')}),[event]);
+assert.equal((await worker.fetch(req('/api/plan','PUT',{revision:4,offset:10,summary:false,eventsGzip:'broken'}),env)).status,400);
+assert.equal((await worker.fetch(req('/api/plan','PUT',{revision:4,offset:10,summary:false,eventsGzip:gzipSync('x'.repeat(410000)).toString('base64')}),env)).status,413);
+console.log('PASS: gzip round trip, corrupt and oversized compressed payloads rejected, identical retried plan accepted without changing revision.');
